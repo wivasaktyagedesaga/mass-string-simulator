@@ -1,1172 +1,755 @@
-
-import streamlit as st
-import streamlit.components.v1 as components
-import numpy as np
 import json
 import math
 
+import numpy as np
+import streamlit as st
+import streamlit.components.v1 as components
+
+
 # ============================================================
-# 1. KONFIGURASI APLIKASI
+# 1. PAGE CONFIGURATION
 # ============================================================
 
 st.set_page_config(
     page_title="Two-DOF Mass-Spring Simulator",
     page_icon="⚙️",
-    layout="wide"
+    layout="wide",
 )
 
 st.title("Two-DOF Mass-Spring System Solver")
 st.caption(
-    "Interactive Mechanical Vibration Analysis | "
-    "Undamped Free Vibration"
+    "Undamped Free Vibration | Forward Analysis | Inverse Analysis "
+    "| Interactive Manual Configuration"
 )
 
+
 # ============================================================
-# 2. FUNGSI PERHITUNGAN
+# 2. NUMERICAL SOLVER
 # ============================================================
 
-def natural_modes(m1, m2, k1, k2):
-    """
-    Menghitung frekuensi alami sistem dua derajat kebebasan.
-    """
+def solve_system(m1, m2, k1, k2):
+    """Solve the symmetric generalized eigenvalue problem K phi = w² M phi."""
+    values = (m1, m2, k1, k2)
+    if not all(np.isfinite(values)) or min(values) <= 0:
+        raise ValueError("Massa dan konstanta pegas harus positif dan berhingga.")
 
-    A = m1 * m2
-    B = m2 * k1 + (m1 + m2) * k2
-    C = k1 * k2
+    mass_matrix = np.diag([m1, m2]).astype(float)
+    stiffness_matrix = np.array(
+        [[k1 + k2, -k2], [-k2, k2]],
+        dtype=float,
+    )
 
-    D = B**2 - 4 * A * C
+    inv_sqrt_mass = np.diag([1.0 / math.sqrt(m1), 1.0 / math.sqrt(m2)])
+    normalized = inv_sqrt_mass @ stiffness_matrix @ inv_sqrt_mass
 
-    if D < 0:
-        raise ValueError("Diskriminan negatif.")
+    eigenvalues, eigenvectors_normalized = np.linalg.eigh(normalized)
 
-    lam1 = (B - math.sqrt(D)) / (2 * A)
-    lam2 = (B + math.sqrt(D)) / (2 * A)
+    if np.any(eigenvalues <= 0):
+        raise ValueError("Sistem tidak menghasilkan eigenvalue positif.")
 
-    if lam1 <= 0 or lam2 <= 0:
-        raise ValueError("Nilai eigen tidak valid.")
+    omega = np.sqrt(eigenvalues)
+    frequency = omega / (2.0 * math.pi)
 
-    w1 = math.sqrt(lam1)
-    w2 = math.sqrt(lam2)
+    # Convert eigenvectors to physical displacement coordinates.
+    modes = inv_sqrt_mass @ eigenvectors_normalized
 
-    f1 = w1 / (2 * math.pi)
-    f2 = w2 / (2 * math.pi)
+    # Normalize each mode so its first component is exactly +1.
+    for index in range(2):
+        modes[:, index] /= modes[0, index]
 
-    return w1, w2, f1, f2
-
-
-def mode_shapes(m1, k1, k2, w1, w2):
-    """
-    Menghitung bentuk mode getaran.
-    """
-
-    r1 = (k1 + k2 - m1 * w1**2) / k2
-    r2 = (k1 + k2 - m1 * w2**2) / k2
-
-    return [1.0, r1], [1.0, r2]
+    return {
+        "M": mass_matrix,
+        "K": stiffness_matrix,
+        "eigenvalues": eigenvalues,
+        "omega": omega,
+        "frequency": frequency,
+        "modes": modes,
+    }
 
 
-def inverse_spring_constants(m1, m2, f1, f2):
-    """
-    Menghitung kemungkinan konstanta pegas
-    berdasarkan dua frekuensi alami.
-    """
-
+def inverse_springs_from_masses(m1, m2, f1, f2):
+    """Find all positive (k1, k2) pairs matching two natural frequencies."""
     if min(m1, m2, f1, f2) <= 0 or f1 >= f2:
         return []
 
-    l1 = (2 * math.pi * f1)**2
-    l2 = (2 * math.pi * f2)**2
+    lam1, lam2 = (2.0 * math.pi * f1) ** 2, (2.0 * math.pi * f2) ** 2
+    product = m1 * m2 * lam1 * lam2
+    coefficient = m2 * (lam1 + lam2)
 
-    P = m1 * m2 * l1 * l2
-    S = m2 * (l1 + l2)
-
-    # (m1+m2)k2² - S*k2 + P = 0
-    D = S**2 - 4 * (m1 + m2) * P
-
-    tolerance = 1e-12 * max(S**2, 1.0)
-
-    if D < -tolerance:
-        return []
-
-    D = max(D, 0.0)
-
-    roots = [
-        (S - math.sqrt(D)) / (2 * (m1 + m2)),
-        (S + math.sqrt(D)) / (2 * (m1 + m2))
-    ]
-
+    # (m1+m2) k2² - coefficient*k2 + product = 0
+    roots = np.roots([m1 + m2, -coefficient, product])
     solutions = []
 
-    for k2 in roots:
-        if k2 > 0:
-            k1 = P / k2
-            solutions.append((k1, k2))
+    for root in roots:
+        if abs(float(np.imag(root))) > 1e-8:
+            continue
+        k2 = float(np.real(root))
+        if k2 <= 0:
+            continue
+        k1 = product / k2
+        check = solve_system(m1, m2, k1, k2)
+        error = float(np.max(np.abs(check["frequency"] - [f1, f2])))
+        if error < 1e-6:
+            solutions.append({"k1": k1, "k2": k2, "error": error})
 
-    return solutions
+    # Remove numerical duplicates in the repeated-root case.
+    unique = []
+    for item in sorted(solutions, key=lambda x: x["k2"]):
+        if not unique or abs(item["k2"] - unique[-1]["k2"]) > 1e-7 * max(1, item["k2"]):
+            unique.append(item)
+    return unique
+
+
+def inverse_masses_from_springs(k1, k2, f1, f2):
+    """Find all positive (m1, m2) pairs matching two natural frequencies."""
+    if min(k1, k2, f1, f2) <= 0 or f1 >= f2:
+        return []
+
+    lam1, lam2 = (2.0 * math.pi * f1) ** 2, (2.0 * math.pi * f2) ** 2
+    product = k1 * k2 / (lam1 * lam2)
+
+    # (k1+k2)m2² - product*(lam1+lam2)m2 + product*k2 = 0
+    roots = np.roots([
+        k1 + k2,
+        -product * (lam1 + lam2),
+        product * k2,
+    ])
+
+    solutions = []
+    for root in roots:
+        if abs(float(np.imag(root))) > 1e-8:
+            continue
+        m2 = float(np.real(root))
+        if m2 <= 0:
+            continue
+        m1 = product / m2
+        check = solve_system(m1, m2, k1, k2)
+        error = float(np.max(np.abs(check["frequency"] - [f1, f2])))
+        if error < 1e-6:
+            solutions.append({"m1": m1, "m2": m2, "error": error})
+
+    unique = []
+    for item in sorted(solutions, key=lambda x: x["m2"]):
+        if not unique or abs(item["m2"] - unique[-1]["m2"]) > 1e-7 * max(1, item["m2"]):
+            unique.append(item)
+    return unique
+
+
+def modal_coefficients(result, u0, v0):
+    """Return C and D for u(t)=Phi[C_i cos(w_i t)+D_i sin(w_i t)]."""
+    phi = result["modes"]
+    omega = result["omega"]
+    C = np.linalg.solve(phi, np.asarray(u0, dtype=float))
+    D = np.linalg.solve(phi, np.asarray(v0, dtype=float)) / omega
+    return C, D
+
+
+def format_vector(values, digits=6):
+    return ", ".join(f"{float(value):.{digits}g}" for value in values)
 
 
 # ============================================================
-# 3. INPUT PARAMETER
+# 3. SIDEBAR: ANALYSIS AND PARAMETERS
 # ============================================================
 
 st.sidebar.title("Simulation Parameters")
 
-mode = st.sidebar.radio(
+analysis = st.sidebar.radio(
     "Analysis Mode",
-    ["Forward Analysis", "Inverse Analysis"]
+    ["Forward Analysis", "Inverse Analysis"],
 )
 
-st.sidebar.subheader("Mass Parameters")
-
-m1 = st.sidebar.number_input(
-    "Mass m1 (kg)",
-    min_value=0.001,
-    value=1.0,
-    step=0.1
-)
-
-m2 = st.sidebar.number_input(
-    "Mass m2 (kg)",
-    min_value=0.001,
-    value=1.0,
-    step=0.1
-)
-
+inverse_type = None
 solutions = []
 
-if mode == "Forward Analysis":
+if analysis == "Forward Analysis":
+    st.sidebar.subheader("Mass Parameters")
+    m1 = st.sidebar.number_input("Mass m1 (kg)", min_value=0.001, value=1.0, step=0.1)
+    m2 = st.sidebar.number_input("Mass m2 (kg)", min_value=0.001, value=1.0, step=0.1)
 
     st.sidebar.subheader("Spring Parameters")
-
-    k1 = st.sidebar.number_input(
-        "Spring Constant k1 (N/m)",
-        min_value=0.001,
-        value=100.0,
-        step=10.0
-    )
-
-    k2 = st.sidebar.number_input(
-        "Spring Constant k2 (N/m)",
-        min_value=0.001,
-        value=100.0,
-        step=10.0
-    )
+    k1 = st.sidebar.number_input("Spring Constant k1 (N/m)", min_value=0.001, value=100.0, step=10.0)
+    k2 = st.sidebar.number_input("Spring Constant k2 (N/m)", min_value=0.001, value=100.0, step=10.0)
 
 else:
-
-    st.sidebar.subheader("Measured Frequencies")
-
-    f1_input = st.sidebar.number_input(
-        "Frequency f1 (Hz)",
-        min_value=0.001,
-        value=0.984,
-        step=0.1
+    st.sidebar.subheader("Inverse Problem")
+    inverse_type = st.sidebar.radio(
+        "What should be calculated?",
+        ["Find spring constants", "Find masses"],
     )
+    f1_input = st.sidebar.number_input("Target frequency f1 (Hz)", min_value=0.001, value=0.9836, step=0.05, format="%.5f")
+    f2_input = st.sidebar.number_input("Target frequency f2 (Hz)", min_value=0.002, value=2.5752, step=0.05, format="%.5f")
 
-    f2_input = st.sidebar.number_input(
-        "Frequency f2 (Hz)",
-        min_value=0.002,
-        value=2.575,
-        step=0.1
-    )
-
-    solutions = inverse_spring_constants(
-        m1, m2, f1_input, f2_input
-    )
-
-    if not solutions:
-        st.error(
-            "Tidak ditemukan pasangan konstanta pegas positif. "
-            "Periksa kembali massa dan frekuensi."
+    if inverse_type == "Find spring constants":
+        st.sidebar.subheader("Known Masses")
+        m1 = st.sidebar.number_input("Known mass m1 (kg)", min_value=0.001, value=1.0, step=0.1)
+        m2 = st.sidebar.number_input("Known mass m2 (kg)", min_value=0.001, value=1.0, step=0.1)
+        solutions = inverse_springs_from_masses(m1, m2, f1_input, f2_input)
+        if not solutions:
+            st.error("Tidak ditemukan pasangan konstanta pegas positif yang memenuhi kedua frekuensi.")
+            st.stop()
+        selected_solution = st.sidebar.selectbox(
+            "Select solution",
+            range(len(solutions)),
+            format_func=lambda i: (
+                f"Solution {i + 1}: k1={solutions[i]['k1']:.5g}, "
+                f"k2={solutions[i]['k2']:.5g} N/m"
+            ),
         )
-        st.stop()
-
-    selected = st.sidebar.selectbox(
-        "Select Solution",
-        range(len(solutions)),
-        format_func=lambda i: (
-            f"Solution {i+1} | "
-            f"k1={solutions[i][0]:.3f}, "
-            f"k2={solutions[i][1]:.3f}"
+        k1 = solutions[selected_solution]["k1"]
+        k2 = solutions[selected_solution]["k2"]
+    else:
+        st.sidebar.subheader("Known Spring Constants")
+        k1 = st.sidebar.number_input("Known spring constant k1 (N/m)", min_value=0.001, value=100.0, step=10.0)
+        k2 = st.sidebar.number_input("Known spring constant k2 (N/m)", min_value=0.001, value=100.0, step=10.0)
+        solutions = inverse_masses_from_springs(k1, k2, f1_input, f2_input)
+        if not solutions:
+            st.error("Tidak ditemukan pasangan massa positif yang memenuhi kedua frekuensi.")
+            st.stop()
+        selected_solution = st.sidebar.selectbox(
+            "Select solution",
+            range(len(solutions)),
+            format_func=lambda i: (
+                f"Solution {i + 1}: m1={solutions[i]['m1']:.5g}, "
+                f"m2={solutions[i]['m2']:.5g} kg"
+            ),
         )
-    )
-
-    k1, k2 = solutions[selected]
-
-# ============================================================
-# 4. KONDISI AWAL
-# ============================================================
+        m1 = solutions[selected_solution]["m1"]
+        m2 = solutions[selected_solution]["m2"]
 
 st.sidebar.divider()
 st.sidebar.subheader("Initial Conditions")
+u10 = st.sidebar.number_input("Initial displacement u1 (m)", value=0.05, step=0.01, format="%.4f")
+u20 = st.sidebar.number_input("Initial displacement u2 (m)", value=0.0, step=0.01, format="%.4f")
+v10 = st.sidebar.number_input("Initial velocity v1 (m/s)", value=0.0, step=0.01, format="%.4f")
+v20 = st.sidebar.number_input("Initial velocity v2 (m/s)", value=0.0, step=0.01, format="%.4f")
 
-u10 = st.sidebar.number_input(
-    "Initial displacement u1 (m)",
-    value=0.05,
-    step=0.01,
-    format="%.4f"
+st.sidebar.divider()
+st.sidebar.subheader("Manual Configuration / Inverse")
+st.sidebar.caption(
+    "Geser massa pada gambar untuk mengubah u1 dan u2. "
+    "Untuk mencari massa dari konfigurasi, percepatan sesaat juga diperlukan."
 )
+manual_a1 = st.sidebar.number_input("Acceleration a1 (m/s²)", value=-5.0, step=0.5, format="%.4f")
+manual_a2 = st.sidebar.number_input("Acceleration a2 (m/s²)", value=5.0, step=0.5, format="%.4f")
 
-u20 = st.sidebar.number_input(
-    "Initial displacement u2 (m)",
-    value=0.0,
-    step=0.01,
-    format="%.4f"
-)
-
-v10 = st.sidebar.number_input(
-    "Initial velocity v1 (m/s)",
-    value=0.0,
-    step=0.01,
-    format="%.4f"
-)
-
-v20 = st.sidebar.number_input(
-    "Initial velocity v2 (m/s)",
-    value=0.0,
-    step=0.01,
-    format="%.4f"
-)
 
 # ============================================================
-# 5. PERHITUNGAN HASIL
+# 4. SOLVE SYSTEM AND GENERAL SOLUTION
 # ============================================================
 
-w1, w2, f1, f2 = natural_modes(
-    m1, m2, k1, k2
-)
+try:
+    result = solve_system(m1, m2, k1, k2)
+except ValueError as exc:
+    st.error(str(exc))
+    st.stop()
 
-mode1, mode2 = mode_shapes(
-    m1, k1, k2, w1, w2
-)
+omega = result["omega"]
+frequency = result["frequency"]
+modes = result["modes"]
+C, D = modal_coefficients(result, [u10, u20], [v10, v20])
 
 st.divider()
 st.header("1. Numerical Results")
 
 c1, c2, c3, c4 = st.columns(4)
+c1.metric("Natural frequency f₁", f"{frequency[0]:.6f} Hz")
+c2.metric("Natural frequency f₂", f"{frequency[1]:.6f} Hz")
+c3.metric("Angular frequency ω₁", f"{omega[0]:.6f} rad/s")
+c4.metric("Angular frequency ω₂", f"{omega[1]:.6f} rad/s")
 
-c1.metric("Frequency 1", f"{f1:.4f} Hz")
-c2.metric("Frequency 2", f"{f2:.4f} Hz")
-c3.metric("Omega 1", f"{w1:.4f} rad/s")
-c4.metric("Omega 2", f"{w2:.4f} rad/s")
+c1, c2, c3, c4 = st.columns(4)
+c1.metric("Mass m₁", f"{m1:.6g} kg")
+c2.metric("Mass m₂", f"{m2:.6g} kg")
+c3.metric("Spring k₁", f"{k1:.6g} N/m")
+c4.metric("Spring k₂", f"{k2:.6g} N/m")
 
-c1, c2 = st.columns(2)
-
-c1.metric("Spring Constant k1", f"{k1:.4f} N/m")
-c2.metric("Spring Constant k2", f"{k2:.4f} N/m")
+if analysis == "Inverse Analysis":
+    st.success(
+        "Parameter inverse berhasil divalidasi dengan forward solver. "
+        f"Frekuensi hasil validasi: {frequency[0]:.6f} Hz dan {frequency[1]:.6f} Hz."
+    )
 
 st.subheader("2. Mode Shapes")
-
-c1, c2 = st.columns(2)
-
-c1.write(f"**Mode 1:** [1, {mode1[1]:.5f}]")
-c2.write(f"**Mode 2:** [1, {mode2[1]:.5f}]")
-
-# ============================================================
-# 6. MODEL MATEMATIS
-# ============================================================
+col1, col2 = st.columns(2)
+col1.write(f"**Mode 1:** `[1, {modes[1, 0]:.7g}]`")
+col2.write(f"**Mode 2:** `[1, {modes[1, 1]:.7g}]`")
 
 st.subheader("3. Mathematical Model")
-
+st.latex(r"M\ddot{\mathbf{u}}+K\mathbf{u}=\mathbf{0}")
 st.latex(
-    r"""
-    M\ddot{u}+Ku=0
-    """
+    rf"M=\begin{{bmatrix}}{m1:.6g}&0\\0&{m2:.6g}\end{{bmatrix}},"
+    rf"\qquad "
+    rf"K=\begin{{bmatrix}}{k1+k2:.6g}&{-k2:.6g}\\{-k2:.6g}&{k2:.6g}\end{{bmatrix}}"
+)
+st.latex(r"\det(K-\omega^2M)=0")
+
+st.subheader("4. General Solution")
+st.caption("Solusi berikut menggunakan kondisi awal yang dimasukkan pada sidebar.")
+st.latex(
+    r"\mathbf{u}(t)=\sum_{i=1}^{2}\boldsymbol{\phi}_i"
+    r"\left[C_i\cos(\omega_i t)+D_i\sin(\omega_i t)\right]"
+)
+st.write(f"Koefisien C: `[{format_vector(C)}]`")
+st.write(f"Koefisien D: `[{format_vector(D)}]`")
+
+phi1 = modes[:, 0]
+phi2 = modes[:, 1]
+st.latex(
+    rf"\boldsymbol{{\phi}}_1=\begin{{bmatrix}}1\\{phi1[1]:.7g}\end{{bmatrix}},"
+    rf"\quad "
+    rf"\boldsymbol{{\phi}}_2=\begin{{bmatrix}}1\\{phi2[1]:.7g}\end{{bmatrix}}"
 )
 
 st.latex(
-    r"""
-    M=
-    \begin{bmatrix}
-    m_1&0\\
-    0&m_2
-    \end{bmatrix}
-    """
+    rf"u_1(t)={C[0]:.6g}\cos({omega[0]:.6g}t)"
+    rf"+{D[0]:.6g}\sin({omega[0]:.6g}t)"
+    rf"+{C[1]:.6g}\cos({omega[1]:.6g}t)"
+    rf"+{D[1]:.6g}\sin({omega[1]:.6g}t)"
+)
+st.latex(
+    rf"u_2(t)={phi1[1]*C[0]:.6g}\cos({omega[0]:.6g}t)"
+    rf"+{phi1[1]*D[0]:.6g}\sin({omega[0]:.6g}t)"
+    rf"+{phi2[1]*C[1]:.6g}\cos({omega[1]:.6g}t)"
+    rf"+{phi2[1]*D[1]:.6g}\sin({omega[1]:.6g}t)"
 )
 
-st.latex(
-    r"""
-    K=
-    \begin{bmatrix}
-    k_1+k_2&-k_2\\
-    -k_2&k_2
-    \end{bmatrix}
-    """
-)
 
 # ============================================================
-# 7. DATA UNTUK JAVASCRIPT
+# 5. DATA FOR THE INTERACTIVE CANVAS
 # ============================================================
 
 simulation_data = {
-    "m1": m1,
-    "m2": m2,
-    "k1": k1,
-    "k2": k2,
-    "u10": u10,
-    "u20": u20,
-    "v10": v10,
-    "v20": v20,
-    "w1": w1,
-    "w2": w2,
-    "r1": mode1[1],
-    "r2": mode2[1]
+    "m1": float(m1),
+    "m2": float(m2),
+    "k1": float(k1),
+    "k2": float(k2),
+    "u10": float(u10),
+    "u20": float(u20),
+    "v10": float(v10),
+    "v20": float(v20),
+    "w1": float(omega[0]),
+    "w2": float(omega[1]),
+    "phi11": float(modes[0, 0]),
+    "phi21": float(modes[1, 0]),
+    "phi12": float(modes[0, 1]),
+    "phi22": float(modes[1, 1]),
+    "a1": float(manual_a1),
+    "a2": float(manual_a2),
 }
+params_json = json.dumps(simulation_data, allow_nan=False)
+
 
 # ============================================================
-# 8. HTML DAN JAVASCRIPT ANIMATION ENGINE
+# 6. HTML / JAVASCRIPT SIMULATION ENGINE
 # ============================================================
 
 html_code = r"""
 <!DOCTYPE html>
 <html>
 <head>
-
+<meta charset="utf-8">
 <style>
-
-* {
-    box-sizing: border-box;
-}
-
-body {
-    margin: 0;
-    padding: 12px;
-    font-family: Arial, sans-serif;
-    color: #263445;
-    background: transparent;
-}
-
-.panel {
-    background: #ffffff;
-    border: 1px solid #dce3eb;
-    border-radius: 12px;
-    padding: 16px;
-    margin-bottom: 14px;
-}
-
-h3 {
-    margin: 0 0 12px 0;
-    font-size: 17px;
-}
-
-.controls {
-    display: flex;
-    flex-wrap: wrap;
-    gap: 9px;
-    align-items: center;
-}
-
-button {
-    border: 0;
-    border-radius: 7px;
-    padding: 10px 18px;
-    font-weight: 600;
-    cursor: pointer;
-    background: #2877b9;
-    color: white;
-}
-
-button.secondary {
-    background: #e8edf3;
-    color: #263445;
-}
-
-button:disabled {
-    opacity: 0.5;
-    cursor: default;
-}
-
-select {
-    border: 1px solid #ccd5df;
-    border-radius: 7px;
-    padding: 9px;
-    background: white;
-}
-
-.status {
-    margin-left: auto;
-    font-size: 12px;
-    color: #66788a;
-}
-
-.readings {
-    display: grid;
-    grid-template-columns: repeat(3, 1fr);
-    gap: 10px;
-    margin-top: 15px;
-}
-
-.reading {
-    background: #f2f6fa;
-    border-radius: 8px;
-    padding: 12px;
-    min-width: 0;
-}
-
-.reading small {
-    display: block;
-    color: #66788a;
-    margin-bottom: 5px;
-}
-
-.reading strong {
-    font-size: 19px;
-    overflow-wrap: anywhere;
-}
-
-canvas {
-    width: 100%;
-    display: block;
-}
-
-#system {
-    height: 390px;
-}
-
-#graph {
-    height: 270px;
-}
-
-.legend {
-    display: flex;
-    gap: 18px;
-    font-size: 12px;
-    color: #66788a;
-    margin-top: 8px;
-}
-
-.dot {
-    display: inline-block;
-    width: 9px;
-    height: 9px;
-    border-radius: 50%;
-    margin-right: 5px;
-}
-
-@media(max-width:480px) {
-    .readings {
-        grid-template-columns: 1fr 1fr;
-    }
-
-    .status {
-        width: 100%;
-        margin-left: 0;
-    }
-}
-
+*{box-sizing:border-box}
+body{margin:0;padding:10px;font-family:Arial,sans-serif;color:#263445;background:transparent}
+.panel{background:#fff;border:1px solid #dce3eb;border-radius:12px;padding:15px;margin-bottom:13px}
+h3{margin:0 0 12px;font-size:17px}
+.controls{display:flex;flex-wrap:wrap;gap:8px;align-items:center}
+button,select,input{border:1px solid #ccd5df;border-radius:7px;padding:9px 12px;font:inherit}
+button{border:0;background:#2877b9;color:white;font-weight:600;cursor:pointer}
+button.secondary{background:#e8edf3;color:#263445}
+button:disabled{opacity:.45;cursor:not-allowed}
+.status{margin-left:auto;font-size:12px;color:#66788a}
+.readings{display:grid;grid-template-columns:repeat(3,1fr);gap:9px;margin-top:13px}
+.reading{background:#f2f6fa;border-radius:8px;padding:10px;min-width:0}
+.reading small{display:block;color:#66788a;margin-bottom:5px}
+.reading strong{font-size:18px;overflow-wrap:anywhere}
+canvas{width:100%;display:block}
+#system{height:430px;touch-action:none;cursor:grab}
+#system.dragging{cursor:grabbing}
+#graph{height:290px}
+.legend{display:flex;gap:16px;font-size:12px;color:#66788a;margin-top:7px;flex-wrap:wrap}
+.dot{display:inline-block;width:9px;height:9px;border-radius:50%;margin-right:5px}
+.note{font-size:12px;color:#66788a;line-height:1.5}
+.inverse-grid{display:grid;grid-template-columns:1fr 1fr;gap:10px}
+.inverse-result{background:#f2f6fa;border-radius:8px;padding:12px;line-height:1.6}
+@media(max-width:520px){.readings{grid-template-columns:1fr 1fr}.status{width:100%;margin:0}.inverse-grid{grid-template-columns:1fr}}
 </style>
-
 </head>
-
 <body>
 
 <div class="panel">
-
-    <h3>Simulation Control</h3>
-
-    <div class="controls">
-
-        <button id="play">▶ Play</button>
-
-        <button id="pause" class="secondary">
-            ❚❚ Pause
-        </button>
-
-        <button id="reset" class="secondary">
-            ↺ Reset
-        </button>
-
-        <select id="speed">
-            <option value="0.25">0.25× Speed</option>
-            <option value="0.5">0.5× Speed</option>
-            <option value="1" selected>1× Speed</option>
-            <option value="1.5">1.5× Speed</option>
-            <option value="2">2× Speed</option>
-            <option value="3">3× Speed</option>
-        </select>
-
-        <span class="status" id="status">
-            ● Ready
-        </span>
-
-    </div>
-
-    <div class="readings">
-
-        <div class="reading">
-            <small>Simulation Time</small>
-            <strong id="clock">0.000 s</strong>
-        </div>
-
-        <div class="reading">
-            <small>Displacement u1</small>
-            <strong id="u1">0.00000 m</strong>
-        </div>
-
-        <div class="reading">
-            <small>Displacement u2</small>
-            <strong id="u2">0.00000 m</strong>
-        </div>
-
-    </div>
-
+  <h3>Simulation Control</h3>
+  <div class="controls">
+    <button id="play">▶ Play</button>
+    <button id="pause" class="secondary">❚❚ Pause</button>
+    <button id="reset" class="secondary">↺ Reset</button>
+    <select id="mode">
+      <option value="combined">Combined modes</option>
+      <option value="1">Mode 1 only</option>
+      <option value="2">Mode 2 only</option>
+    </select>
+    <select id="speed">
+      <option value="0.25">0.25×</option>
+      <option value="0.5">0.5×</option>
+      <option value="1" selected>1×</option>
+      <option value="1.5">1.5×</option>
+      <option value="2">2×</option>
+      <option value="3">3×</option>
+    </select>
+    <span class="status" id="status">● Equilibrium</span>
+  </div>
+  <div class="readings">
+    <div class="reading"><small>Simulation time</small><strong id="clock">0.000 s</strong></div>
+    <div class="reading"><small>Displacement u₁</small><strong id="u1">0.00000 m</strong></div>
+    <div class="reading"><small>Displacement u₂</small><strong id="u2">0.00000 m</strong></div>
+  </div>
+  <p class="note">Urutan: posisi kesetimbangan → transisi ke kondisi awal → Ready → Play. Transisi awal hanya visual, sedangkan osilasi setelah Play mengikuti solusi persamaan diferensial.</p>
 </div>
-
 
 <div class="panel">
-
-    <h3>Live Mechanical System</h3>
-
-    <canvas id="system"></canvas>
-
-    <div class="legend">
-        <span>
-            <i class="dot" style="background:#2877b9"></i>
-            Mass 1
-        </span>
-
-        <span>
-            <i class="dot" style="background:#e69b32"></i>
-            Mass 2
-        </span>
-    </div>
-
+  <h3>Live Mechanical System</h3>
+  <canvas id="system"></canvas>
+  <div class="legend">
+    <span><i class="dot" style="background:#2877b9"></i>Mass 1</span>
+    <span><i class="dot" style="background:#e69b32"></i>Mass 2</span>
+    <span>Garis putus-putus = posisi kesetimbangan</span>
+  </div>
+  <p class="note">Seret bagian massa ketika Ready atau Paused untuk mengubah simpangan. Ketika massa digeser, sistem beralih ke Combined modes agar kondisi konfigurasi baru tetap dapat direpresentasikan.</p>
 </div>
-
 
 <div class="panel">
-
-    <h3>Live Displacement Response</h3>
-
-    <canvas id="graph"></canvas>
-
-    <div class="legend">
-        <span>
-            <i class="dot" style="background:#2877b9"></i>
-            u1(t)
-        </span>
-
-        <span>
-            <i class="dot" style="background:#e69b32"></i>
-            u2(t)
-        </span>
-    </div>
-
+  <h3>Live Displacement Response</h3>
+  <canvas id="graph"></canvas>
+  <div class="legend">
+    <span><i class="dot" style="background:#2877b9"></i>u₁(t)</span>
+    <span><i class="dot" style="background:#e69b32"></i>u₂(t)</span>
+    <span>Kurva teori ditampilkan sebelum Play.</span>
+  </div>
 </div>
 
+<div class="panel">
+  <h3>Manual Configuration - Inverse Mass Estimation</h3>
+  <div class="inverse-grid">
+    <label class="note">Acceleration a₁ (m/s²)<br><input id="a1" type="number" step="0.01" value="__A1__"></label>
+    <label class="note">Acceleration a₂ (m/s²)<br><input id="a2" type="number" step="0.01" value="__A2__"></label>
+  </div>
+  <p class="note">Massa dihitung dari konfigurasi hasil drag dan percepatan yang dimasukkan, dengan asumsi tidak ada gaya luar: M ü + K u = 0. Posisi saja tidak cukup untuk menentukan massa.</p>
+  <div class="inverse-result" id="inverseResult">Geser salah satu massa untuk mengatur konfigurasi, lalu masukkan percepatannya.</div>
+</div>
 
 <script>
-
 const P = __PARAMS__;
+const canvas = document.getElementById("system");
+const graph = document.getElementById("graph");
+const ctx = canvas.getContext("2d");
+const gctx = graph.getContext("2d");
 
-const systemCanvas = document.getElementById("system");
-const graphCanvas = document.getElementById("graph");
+const W1=P.w1, W2=P.w2;
+const PHI=[[P.phi11,P.phi12],[P.phi21,P.phi22]];
+let mode="combined", playing=false, simTime=0, speed=1, lastFrame=null;
+let state="equilibrium", prepStart=null, prepDuration=850, equilibriumStart=null, equilibriumHold=900;
+let u0=[P.u10,P.u20], v0=[P.v10,P.v20];
+let current=[0,0], history=[], dragIndex=-1;
+let coeff=makeCoefficients(u0,v0);
+const maxHistory=1400;
+const visibleTime=8;
 
-const sctx = systemCanvas.getContext("2d");
-const gctx = graphCanvas.getContext("2d");
+// Fixed drawing scale: it does not change frame by frame.
+const maxInitial=Math.max(Math.abs(P.u10),Math.abs(P.u20),0.02);
+const visualScale=Math.min(95/maxInitial,260);
+const eq=[145,310];
+const massH=42, massW=104;
 
-let playing = false;
-let simTime = 0;
-let speed = 1;
-let lastFrame = null;
-
-let history = [];
-const maxHistory = 600;
-
-const {m1,m2,k1,k2,u10,u20,v10,v20,w1,w2,r1,r2} = P;
-
-
-// ==================================================
-// 1. KOEFISIEN RESPONS MODAL
-// ==================================================
-
-const den = r2-r1;
-
-const A1 = (u10*r2-u20)/den;
-const A2 = (u20-u10*r1)/den;
-
-const B1 = (v10*r2-v20)/(den*w1);
-const B2 = (v20-v10*r1)/(den*w2);
-
-
-// ==================================================
-// 2. FUNGSI RESPONS GETARAN
-// ==================================================
-
-function response(t) {
-
-    const q1 =
-        A1*Math.cos(w1*t) +
-        B1*Math.sin(w1*t);
-
-    const q2 =
-        A2*Math.cos(w2*t) +
-        B2*Math.sin(w2*t);
-
-    const u1 = q1+q2;
-    const u2 = r1*q1+r2*q2;
-
-    return {u1,u2};
+function makeCoefficients(u,v){
+  const det=PHI[0][0]*PHI[1][1]-PHI[0][1]*PHI[1][0];
+  const C=[
+    (u[0]*PHI[1][1]-u[1]*PHI[0][1])/det,
+    (PHI[0][0]*u[1]-PHI[1][0]*u[0])/det
+  ];
+  const qv=[
+    (v[0]*PHI[1][1]-v[1]*PHI[0][1])/det,
+    (PHI[0][0]*v[1]-PHI[1][0]*v[0])/det
+  ];
+  return {C,D:[qv[0]/W1,qv[1]/W2]};
 }
-
-
-// ==================================================
-// 3. FUNGSI RESIZE CANVAS
-// ==================================================
-
-function resizeCanvas(canvas,ctx) {
-
-    const rect = canvas.getBoundingClientRect();
-
-    const ratio = window.devicePixelRatio || 1;
-
-    canvas.width = rect.width*ratio;
-    canvas.height = rect.height*ratio;
-
-    ctx.setTransform(ratio,0,0,ratio,0,0);
-
-    return {
-        width: rect.width,
-        height: rect.height
-    };
+function response(t){
+  const q=[];
+  for(let i=0;i<2;i++){
+    const wi=i===0?W1:W2;
+    q[i]=coeff.C[i]*Math.cos(wi*t)+coeff.D[i]*Math.sin(wi*t);
+  }
+  let first=PHI[0][0]*q[0]+PHI[0][1]*q[1];
+  let second=PHI[1][0]*q[0]+PHI[1][1]*q[1];
+  if(mode==="1"){
+    first=PHI[0][0]*q[0]; second=PHI[1][0]*q[0];
+  }else if(mode==="2"){
+    first=PHI[0][1]*q[1]; second=PHI[1][1]*q[1];
+  }
+  return [first,second];
 }
-
-
-// ==================================================
-// 4. FUNGSI MENGGAMBAR PEGAS
-// ==================================================
-
-function drawSpring(ctx,x,y1,y2,amplitude=9,coils=9) {
-
-    ctx.beginPath();
-    ctx.moveTo(x,y1);
-
-    const length = y2-y1;
-
-    for(let i=1;i<=coils*2;i++) {
-
-        const y = y1+length*i/(coils*2+1);
-
-        const offset = i%2===1 ? amplitude : -amplitude;
-
-        ctx.lineTo(x+offset,y);
+function setMode(next){
+  mode=next;
+  // A pure-mode display uses the corresponding modal component only.
+  const status=mode==="combined"?"Combined modes":`Mode ${mode} only`;
+  document.getElementById("status").textContent="● "+status+" - Ready";
+  renderAll();
+}
+function resize(c,context){
+  const r=c.getBoundingClientRect(), d=window.devicePixelRatio||1;
+  c.width=Math.max(1,Math.round(r.width*d));
+  c.height=Math.max(1,Math.round(r.height*d));
+  context.setTransform(d,0,0,d,0,0);
+  return {w:r.width,h:r.height};
+}
+function spring(x,y1,y2,amplitude=8,coils=10){
+  ctx.beginPath(); ctx.moveTo(x,y1);
+  const length=y2-y1;
+  for(let i=1;i<=coils*2;i++){
+    const y=y1+length*i/(coils*2+1);
+    ctx.lineTo(x+(i%2?amplitude:-amplitude),y);
+  }
+  ctx.lineTo(x,y2); ctx.stroke();
+}
+function drawSystem(u){
+  const {w,h}=resize(canvas,ctx);
+  ctx.clearRect(0,0,w,h);
+  const x=w/2;
+  const y1=eq[0]-u[0]*visualScale, y2=eq[1]-u[1]*visualScale;
+  // support and equilibrium references
+  ctx.fillStyle="#536579"; ctx.fillRect(x-100,28,200,7);
+  ctx.strokeStyle="#a0acb9"; ctx.lineWidth=2;
+  for(let i=0;i<10;i++){
+    ctx.beginPath();ctx.moveTo(x-100+i*22,35);ctx.lineTo(x-107+i*22,47);ctx.stroke();
+  }
+  ctx.setLineDash([4,5]);ctx.strokeStyle="#b7c3cf";ctx.lineWidth=1;
+  [eq[0],eq[1]].forEach(y=>{ctx.beginPath();ctx.moveTo(x-85,y);ctx.lineTo(x+85,y);ctx.stroke();});
+  ctx.setLineDash([]);
+  // springs follow their actual endpoints
+  ctx.strokeStyle="#2877b9";ctx.lineWidth=3;
+  spring(x,35,y1-massH/2);
+  spring(x,y1+massH/2,y2-massH/2);
+  // masses
+  ctx.fillStyle="#2877b9";ctx.fillRect(x-massW/2,y1-massH/2,massW,massH);
+  ctx.fillStyle="#e69b32";ctx.fillRect(x-massW/2,y2-massH/2,massW,massH);
+  ctx.font="bold 15px Arial";ctx.textAlign="center";ctx.textBaseline="middle";ctx.fillStyle="white";
+  ctx.fillText("m₁",x,y1);ctx.fillText("m₂",x,y2);
+  ctx.font="12px Arial";ctx.fillStyle="#526477";
+  ctx.fillText(`k₁ = ${P.k1.toFixed(2)} N/m`,x+100,(35+y1)/2);
+  ctx.fillText(`k₂ = ${P.k2.toFixed(2)} N/m`,x+100,(y1+y2)/2);
+  ctx.font="11px Arial";ctx.textAlign="left";ctx.fillStyle="#77889a";
+  ctx.fillText("Equilibrium",8,eq[0]-7);ctx.fillText("Equilibrium",8,eq[1]-7);
+  ctx.fillStyle="#66788a";ctx.textAlign="left";
+  ctx.fillText(`u₁ = ${u[0].toFixed(4)} m`,8,eq[0]+24);
+  ctx.fillText(`u₂ = ${u[1].toFixed(4)} m`,8,eq[1]+24);
+}
+function drawGraph(){
+  const {w,h}=resize(graph,gctx);gctx.clearRect(0,0,w,h);
+  const left=48,right=w-12,top=16,bottom=h-30,gw=right-left,gh=bottom-top;
+  const maxV=Math.max(0.02,Math.abs(u0[0]),Math.abs(u0[1]))*1.35;
+  const zero=top+gh/2;
+  gctx.strokeStyle="#e2e8ef";gctx.lineWidth=1;
+  for(let i=0;i<=4;i++){const y=top+gh*i/4;gctx.beginPath();gctx.moveTo(left,y);gctx.lineTo(right,y);gctx.stroke();}
+  gctx.strokeStyle="#8797a7";gctx.beginPath();gctx.moveTo(left,zero);gctx.lineTo(right,zero);gctx.stroke();
+  gctx.fillStyle="#657589";gctx.font="11px Arial";gctx.textAlign="right";
+  gctx.fillText(maxV.toFixed(3),left-5,top+5);gctx.fillText("0",left-5,zero+4);gctx.fillText((-maxV).toFixed(3),left-5,bottom);
+  gctx.textAlign="center";gctx.fillText("Time (s)",(left+right)/2,h-5);
+  const end=Math.max(8,simTime), start=Math.max(0,end-visibleTime);
+  function plot(index,color){
+    gctx.beginPath();
+    const samples=220;
+    for(let j=0;j<=samples;j++){
+      const t=start+(end-start)*j/samples, val=response(t)[index];
+      const x=left+(t-start)/(end-start)*gw;
+      const y=zero-val/maxV*gh/2;
+      if(j===0)gctx.moveTo(x,y);else gctx.lineTo(x,y);
     }
-
-    ctx.lineTo(x,y2);
-
-    ctx.stroke();
-
+    gctx.strokeStyle=color;gctx.lineWidth=2.1;gctx.stroke();
+  }
+  plot(0,"#2877b9");plot(1,"#e69b32");
+  if(simTime>0){
+    const x=left+(simTime-start)/(end-start)*gw;
+    gctx.strokeStyle="#263445";gctx.setLineDash([3,3]);gctx.beginPath();gctx.moveTo(x,top);gctx.lineTo(x,bottom);gctx.stroke();gctx.setLineDash([]);
+  }
 }
-
-
-// ==================================================
-// 5. FUNGSI MENGGAMBAR SISTEM MASSA-PEGAS
-// ==================================================
-
-function drawSystem(u1,u2) {
-
-    const {width,height} = resizeCanvas(
-        systemCanvas,sctx
-    );
-
-    const ctx = sctx;
-
-    ctx.clearRect(0,0,width,height);
-
-    const center = width/2;
-
-    const massWidth = Math.min(110,width*0.36);
-    const massHeight = 43;
-
-    const top = 40;
-
-    const equilibrium1 = height*0.34;
-    const equilibrium2 = height*0.70;
-
-    const visualScale = Math.min(
-        height*0.13/
-        Math.max(Math.abs(u1),Math.abs(u2),0.01),
-        250
-    );
-
-    const y1 = equilibrium1-u1*visualScale;
-    const y2 = equilibrium2-u2*visualScale;
-
-    // Penyangga
-    ctx.fillStyle = "#536579";
-    ctx.fillRect(center-100,top,200,7);
-
-    for(let i=0;i<10;i++) {
-
-        ctx.beginPath();
-        ctx.moveTo(center-100+i*22,top);
-        ctx.lineTo(center-107+i*22,top+12);
-        ctx.strokeStyle = "#a0acb9";
-        ctx.lineWidth = 2;
-        ctx.stroke();
-    }
-
-    // Pegas pertama
-    ctx.strokeStyle = "#2877b9";
-    ctx.lineWidth = 3;
-
-    drawSpring(
-        ctx,
-        center,
-        top+7,
-        y1-massHeight/2
-    );
-
-    // Pegas kedua
-    drawSpring(
-        ctx,
-        center,
-        y1+massHeight/2,
-        y2-massHeight/2
-    );
-
-    // Massa 1
-    ctx.fillStyle = "#2877b9";
-    ctx.fillRect(
-        center-massWidth/2,
-        y1-massHeight/2,
-        massWidth,
-        massHeight
-    );
-
-    // Massa 2
-    ctx.fillStyle = "#e69b32";
-    ctx.fillRect(
-        center-massWidth/2,
-        y2-massHeight/2,
-        massWidth,
-        massHeight
-    );
-
-    // Label massa
-    ctx.font = "bold 15px Arial";
-    ctx.textAlign = "center";
-    ctx.textBaseline = "middle";
-
-    ctx.fillStyle = "white";
-    ctx.fillText("m₁",center,y1);
-    ctx.fillText("m₂",center,y2);
-
-    // Label konstanta pegas
-    ctx.font = "13px Arial";
-    ctx.fillStyle = "#526477";
-
-    ctx.fillText(
-        "k₁ = "+k1.toFixed(1)+" N/m",
-        center+68,
-        (top+y1)/2
-    );
-
-    ctx.fillText(
-        "k₂ = "+k2.toFixed(1)+" N/m",
-        center+68,
-        (y1+y2)/2
-    );
-
-    // Garis kesetimbangan
-    ctx.setLineDash([4,5]);
-    ctx.strokeStyle = "#b7c3cf";
-    ctx.lineWidth = 1;
-
-    ctx.beginPath();
-    ctx.moveTo(center-massWidth/2-15,equilibrium1);
-    ctx.lineTo(center+massWidth/2+15,equilibrium1);
-
-    ctx.moveTo(center-massWidth/2-15,equilibrium2);
-    ctx.lineTo(center+massWidth/2+15,equilibrium2);
-
-    ctx.stroke();
-    ctx.setLineDash([]);
-
-    ctx.font = "11px Arial";
-    ctx.fillStyle = "#77889a";
-    ctx.textAlign = "left";
-
-    ctx.fillText("Equilibrium",8,equilibrium1-7);
-    ctx.fillText("Equilibrium",8,equilibrium2-7);
-
+function updateReadings(u){
+  document.getElementById("clock").textContent=simTime.toFixed(3)+" s";
+  document.getElementById("u1").textContent=u[0].toFixed(5)+" m";
+  document.getElementById("u2").textContent=u[1].toFixed(5)+" m";
 }
-
-
-// ==================================================
-// 6. FUNGSI MENGGAMBAR GRAFIK REALTIME
-// ==================================================
-
-function drawGraph() {
-
-    const {width,height} = resizeCanvas(
-        graphCanvas,gctx
-    );
-
-    const ctx = gctx;
-
-    ctx.clearRect(0,0,width,height);
-
-    const left = 48;
-    const right = width-12;
-    const top = 18;
-    const bottom = height-30;
-
-    const graphWidth = right-left;
-    const graphHeight = bottom-top;
-
-    const visibleTime = 8;
-
-    const recent = history.filter(
-        p => p.t >= Math.max(0,simTime-visibleTime)
-    );
-
-    let maxValue = 0.01;
-
-    recent.forEach(p => {
-        maxValue = Math.max(
-            maxValue,
-            Math.abs(p.u1),
-            Math.abs(p.u2)
-        );
-    });
-
-    maxValue *= 1.2;
-
-    // Grid
-    ctx.strokeStyle = "#e2e8ef";
-    ctx.lineWidth = 1;
-
-    for(let i=0;i<=4;i++) {
-
-        const y = top+graphHeight*i/4;
-
-        ctx.beginPath();
-        ctx.moveTo(left,y);
-        ctx.lineTo(right,y);
-        ctx.stroke();
-    }
-
-    // Sumbu nol
-    const zeroY = top+graphHeight/2;
-
-    ctx.strokeStyle = "#8797a7";
-
-    ctx.beginPath();
-    ctx.moveTo(left,zeroY);
-    ctx.lineTo(right,zeroY);
-    ctx.stroke();
-
-    // Label sumbu
-    ctx.fillStyle = "#657589";
-    ctx.font = "11px Arial";
-
-    ctx.textAlign = "center";
-    ctx.fillText(
-        "Time (s)",
-        (left+right)/2,
-        height-5
-    );
-
-    ctx.textAlign = "right";
-    ctx.fillText(
-        "+"+maxValue.toFixed(3),
-        left-6,
-        top+5
-    );
-
-    ctx.fillText(
-        "0",
-        left-6,
-        zeroY+4
-    );
-
-    ctx.fillText(
-        "-"+maxValue.toFixed(3),
-        left-6,
-        bottom
-    );
-
-    if(recent.length<2) return;
-
-    const startTime = Math.max(
-        0,simTime-visibleTime
-    );
-
-    const endTime = Math.max(
-        startTime+0.001,simTime
-    );
-
-    function plot(key,color) {
-
-        ctx.beginPath();
-
-        recent.forEach((point,index)=>{
-
-            const x = left+
-                (point.t-startTime)/
-                (endTime-startTime)*graphWidth;
-
-            const y = zeroY-
-                point[key]/maxValue*graphHeight/2;
-
-            if(index===0) {
-                ctx.moveTo(x,y);
-            } else {
-                ctx.lineTo(x,y);
-            }
-
-        });
-
-        ctx.strokeStyle = color;
-        ctx.lineWidth = 2.2;
-        ctx.stroke();
-
-    }
-
-    plot("u1","#2877b9");
-    plot("u2","#e69b32");
-
+function renderAll(u=current){
+  current=[u[0],u[1]];drawSystem(current);drawGraph();updateReadings(current);
 }
-
-
-// ==================================================
-// 7. UPDATE HASIL NUMERIK
-// ==================================================
-
-function updateReadings(u1,u2) {
-
-    document.getElementById("clock").textContent =
-        simTime.toFixed(3)+" s";
-
-    document.getElementById("u1").textContent =
-        u1.toFixed(5)+" m";
-
-    document.getElementById("u2").textContent =
-        u2.toFixed(5)+" m";
-
+function setStatus(text){document.getElementById("status").textContent="● "+text;}
+function prepareInitial(){
+  playing=false;simTime=0;lastFrame=null;state="equilibrium-hold";prepStart=null;equilibriumStart=null;
+  current=[0,0];history=[];
+  setStatus("Equilibrium position");
+  renderAll([0,0]);
+  requestAnimationFrame(holdEquilibriumFrame);
 }
-
-
-// ==================================================
-// 8. MESIN ANIMASI REALTIME
-// ==================================================
-
-function animate(timestamp) {
-
-    if(!playing) return;
-
-    if(lastFrame===null) {
-        lastFrame=timestamp;
-    }
-
-    const delta = Math.min(
-        (timestamp-lastFrame)/1000,
-        0.05
-    );
-
-    lastFrame=timestamp;
-
-    simTime += delta*speed;
-
-    const result = response(simTime);
-
-    history.push({
-        t:simTime,
-        u1:result.u1,
-        u2:result.u2
-    });
-
-    if(history.length>maxHistory) {
-        history.shift();
-    }
-
-    drawSystem(result.u1,result.u2);
-
-    drawGraph();
-
-    updateReadings(
-        result.u1,
-        result.u2
-    );
-
-    requestAnimationFrame(animate);
-
+function holdEquilibriumFrame(timestamp){
+  if(state!=="equilibrium-hold")return;
+  if(equilibriumStart===null)equilibriumStart=timestamp;
+  renderAll([0,0]);
+  if(timestamp-equilibriumStart<equilibriumHold){
+    requestAnimationFrame(holdEquilibriumFrame);
+  }else{
+    state="preparing";
+    setStatus("Preparing initial configuration");
+    requestAnimationFrame(prepareFrame);
+  }
 }
-
-
-// ==================================================
-// 9. TOMBOL PLAY
-// ==================================================
-
+function prepareFrame(timestamp){
+  if(state!=="preparing")return;
+  if(prepStart===null)prepStart=timestamp;
+  const p=Math.min(1,(timestamp-prepStart)/prepDuration);
+  const eased=p*p*(3-2*p);
+  const target=mode==="1"
+    ? [PHI[0][0]*coeff.C[0],PHI[1][0]*coeff.C[0]]
+    : mode==="2"
+      ? [PHI[0][1]*coeff.C[1],PHI[1][1]*coeff.C[1]]
+      : u0;
+  renderAll([target[0]*eased,target[1]*eased]);
+  if(p<1){requestAnimationFrame(prepareFrame);}
+  else{
+    state="ready";current=target;simTime=0;
+    history=[{t:0,u1:current[0],u2:current[1]}];
+    setStatus("Ready - waiting for Play");
+    renderAll(current);
+  }
+}
+function animate(timestamp){
+  if(!playing)return;
+  if(lastFrame===null)lastFrame=timestamp;
+  const dt=Math.min((timestamp-lastFrame)/1000,0.05);
+  lastFrame=timestamp;simTime+=dt*speed;
+  const u=response(simTime);current=u;
+  history.push({t:simTime,u1:u[0],u2:u[1]});
+  if(history.length>maxHistory)history.shift();
+  renderAll(u);
+  requestAnimationFrame(animate);
+}
 document.getElementById("play").onclick=()=>{
-
-    if(playing) return;
-
-    playing=true;
-    lastFrame=null;
-
-    document.getElementById("status").textContent =
-        "● Running";
-
-    requestAnimationFrame(animate);
-
+  if(playing)return;
+  if(state==="preparing")return;
+  playing=true;state="playing";lastFrame=null;setStatus("Running");
+  requestAnimationFrame(animate);
 };
-
-
-// ==================================================
-// 10. TOMBOL PAUSE
-// ==================================================
-
 document.getElementById("pause").onclick=()=>{
-
-    playing=false;
-    lastFrame=null;
-
-    document.getElementById("status").textContent =
-        "● Paused";
-
+  playing=false;lastFrame=null;state="paused";setStatus("Paused");
 };
-
-
-// ==================================================
-// 11. TOMBOL RESET
-// ==================================================
-
 document.getElementById("reset").onclick=()=>{
-
-    playing=false;
-
-    simTime=0;
-    lastFrame=null;
-
-    history=[];
-
-    const result=response(0);
-
-    history.push({
-        t:0,
-        u1:result.u1,
-        u2:result.u2
-    });
-
-    drawSystem(result.u1,result.u2);
-
-    drawGraph();
-
-    updateReadings(
-        result.u1,
-        result.u2
-    );
-
-    document.getElementById("status").textContent =
-        "● Reset";
-
+  coeff=makeCoefficients([P.u10,P.u20],[P.v10,P.v20]);
+  u0=[P.u10,P.u20];v0=[P.v10,P.v20];mode=document.getElementById("mode").value;
+  document.getElementById("mode").value=mode;
+  prepareInitial();
+};
+document.getElementById("speed").onchange=e=>{speed=Number(e.target.value);};
+document.getElementById("mode").onchange=e=>{
+  playing=false;lastFrame=null;setMode(e.target.value);prepareInitial();
 };
 
-
-// ==================================================
-// 12. PENGATUR KECEPATAN
-// ==================================================
-
-document.getElementById("speed").onchange=(event)=>{
-
-    speed=Number(event.target.value);
-
-};
-
-
-// ==================================================
-// 13. INISIALISASI
-// ==================================================
-
-function initialize() {
-
-    const result=response(0);
-
-    history=[{
-        t:0,
-        u1:result.u1,
-        u2:result.u2
-    }];
-
-    drawSystem(result.u1,result.u2);
-
-    drawGraph();
-
-    updateReadings(
-        result.u1,
-        result.u2
-    );
-
+// Dragging is enabled in Ready or Paused states.
+function pointerPosition(event){
+  const r=canvas.getBoundingClientRect();
+  return {x:event.clientX-r.left,y:event.clientY-r.top};
 }
+canvas.addEventListener("pointerdown",event=>{
+  if(playing||state==="preparing"||state==="equilibrium-hold")return;
+  const p=pointerPosition(event), x=canvas.clientWidth/2;
+  const y1=eq[0]-current[0]*visualScale,y2=eq[1]-current[1]*visualScale;
+  if(Math.abs(p.x-x)<=massW/2+12 && Math.abs(p.y-y1)<=massH/2+12)dragIndex=0;
+  else if(Math.abs(p.x-x)<=massW/2+12 && Math.abs(p.y-y2)<=massH/2+12)dragIndex=1;
+  if(dragIndex>=0){canvas.classList.add("dragging");canvas.setPointerCapture(event.pointerId);}
+});
+canvas.addEventListener("pointermove",event=>{
+  if(dragIndex<0)return;
+  const p=pointerPosition(event), index=dragIndex;
+  const displacement=(eq[index]-p.y)/visualScale;
+  u0[index]=displacement;
+  current[index]=displacement;
+  v0=[0,0];
+  coeff=makeCoefficients(u0,v0);
+  mode="combined";document.getElementById("mode").value="combined";
+  simTime=0;state="ready";
+  setStatus("Manual configuration - Ready");
+  renderAll(current);
+  updateInverse();
+});
+function endDrag(){dragIndex=-1;canvas.classList.remove("dragging");}
+canvas.addEventListener("pointerup",endDrag);
+canvas.addEventListener("pointercancel",endDrag);
 
-window.addEventListener("resize",initialize);
+function updateInverse(){
+  const a1=Number(document.getElementById("a1").value);
+  const a2=Number(document.getElementById("a2").value);
+  const F1=(P.k1+P.k2)*u0[0]-P.k2*u0[1];
+  const F2=-P.k2*u0[0]+P.k2*u0[1];
+  const tol=1e-10;
+  let message=`Current configuration: u₁ = ${u0[0].toFixed(6)} m; u₂ = ${u0[1].toFixed(6)} m<br>`;
+  if(!Number.isFinite(a1)||!Number.isFinite(a2)||Math.abs(a1)<tol||Math.abs(a2)<tol){
+    message+="Massa belum dapat ditentukan: a₁ dan a₂ harus terukur dan tidak nol.";
+  }else{
+    const mass1=-F1/a1,mass2=-F2/a2;
+    if(mass1>0&&mass2>0&&Number.isFinite(mass1)&&Number.isFinite(mass2)){
+      message+=`Estimated m₁ = <b>${mass1.toFixed(6)} kg</b><br>Estimated m₂ = <b>${mass2.toFixed(6)} kg</b>`;
+    }else{
+      message+="Tidak ada pasangan massa positif yang memenuhi konfigurasi dan percepatan tersebut.";
+    }
+  }
+  document.getElementById("inverseResult").innerHTML=message;
+}
+document.getElementById("a1").addEventListener("input",updateInverse);
+document.getElementById("a2").addEventListener("input",updateInverse);
 
-initialize();
-
+window.addEventListener("resize",()=>renderAll(current));
+updateInverse();
+prepareInitial();
 </script>
-
 </body>
 </html>
 """
 
-# Mengirim parameter Python ke JavaScript
-params_json = json.dumps(simulation_data)
-
-html_code = html_code.replace(
-    "__PARAMS__",
-    params_json
+html_code = (
+    html_code
+    .replace("__PARAMS__", params_json)
+    .replace("__A1__", f"{manual_a1:.6g}")
+    .replace("__A2__", f"{manual_a2:.6g}")
 )
-
-# ============================================================
-# 9. MENAMPILKAN ANIMASI
-# ============================================================
 
 st.divider()
-st.header("4. Real-Time Motion Simulation")
-
+st.header("5. Interactive Mechanical Simulation")
 st.caption(
-    "Gunakan tombol Play untuk menjalankan gerakan kedua massa. "
-    "Grafik akan diperbarui secara bersamaan."
+    "Ubah parameter pada sidebar untuk menghitung ulang sistem. "
+    "Pegas mengikuti posisi massa; posisi kesetimbangan ditampilkan sebelum "
+    "transisi ke kondisi awal dan osilasi."
 )
+components.html(html_code, height=1370, scrolling=False)
 
-components.html(
-    html_code,
-    height=1050,
-    scrolling=False
-)
+with st.expander("Model assumptions and interpretation"):
+    st.markdown(
+        """
+        **Asumsi model**
+        1. Dua massa dan dua pegas linear.
+        2. Tidak ada redaman.
+        3. Tidak ada gaya luar dan gravitasi tidak dimodelkan secara eksplisit.
+        4. Gerakan diukur relatif terhadap posisi kesetimbangan.
+        5. Persamaan gerak: `M ü + K u = 0`.
 
-st.caption(
-    "Simulation Engine: Python + JavaScript Canvas + "
-    "requestAnimationFrame"
-)
+        **Interpretasi manual inverse**
 
-# ============================================================
-# 10. INFORMASI SISTEM
-# ============================================================
+        Posisi `u1` dan `u2` saja tidak cukup untuk menentukan massa. Fitur
+        inverse konfigurasi juga membutuhkan percepatan sesaat `a1` dan `a2`.
+        Nilai percepatan yang dimasukkan harus berasal dari pengukuran atau
+        kondisi dinamis yang diketahui. Hasil inverse tidak boleh dianggap
+        teridentifikasi jika percepatannya nol atau menghasilkan massa negatif.
 
-with st.expander("Model assumptions and information"):
+        **Interpretasi mode**
 
-    st.markdown("""
-    **Physical assumptions:**
-
-    1. Sistem terdiri dari dua massa dan dua pegas.
-    2. Pegas bersifat linear.
-    3. Tidak terdapat redaman.
-    4. Tidak terdapat gaya eksternal.
-    5. Gerakan dihitung relatif terhadap posisi kesetimbangan.
-    6. Kondisi awal berupa perpindahan dan kecepatan kedua massa.
-
-    **Equations of motion:**
-
-    M u'' + K u = 0
-
-    **Mass matrix:**
-
-    M = [[m1, 0], [0, m2]]
-
-    **Stiffness matrix:**
-
-    K = [[k1+k2, -k2], [-k2, k2]]
-    """)
+        Mode 1 dan Mode 2 menampilkan kontribusi masing-masing modus alami.
+        Jika kondisi awal tidak persis searah dengan satu bentuk modus, mode
+        tunggal hanya menampilkan komponen modal terpilih. Combined modes
+        mempertahankan kondisi awal lengkap.
+        """
+    )
