@@ -101,37 +101,112 @@ def inverse_springs_from_masses(m1, m2, f1, f2):
 
 
 def inverse_masses_from_springs(k1, k2, f1, f2):
-    """Find all positive (m1, m2) pairs matching two natural frequencies."""
-    if min(k1, k2, f1, f2) <= 0 or f1 >= f2:
+
+def inverse_springs_from_masses(m1, m2, f1, f2):
+    """
+    Find all positive (k1, k2) pairs matching two natural frequencies.
+
+    Derived equation:
+    (m1+m2)*k2^2
+    - m1*m2*(lam1+lam2)*k2
+    + m1*m2^2*lam1*lam2 = 0
+    """
+
+    values = (m1, m2, f1, f2)
+
+    if not all(np.isfinite(values)):
         return []
 
-    lam1, lam2 = (2.0 * math.pi * f1) ** 2, (2.0 * math.pi * f2) ** 2
-    product = k1 * k2 / (lam1 * lam2)
+    if min(values) <= 0 or f1 >= f2:
+        return []
 
-    # (k1+k2)m2² - product*(lam1+lam2)m2 + product*k2 = 0
-    roots = np.roots([
-        k1 + k2,
-        -product * (lam1 + lam2),
-        product * k2,
-    ])
+    lam1 = (2.0 * math.pi * f1) ** 2
+    lam2 = (2.0 * math.pi * f2) ** 2
+
+    # Product relation:
+    # k1*k2 = m1*m2*lam1*lam2
+    product = m1 * m2 * lam1 * lam2
+
+    # Correct quadratic coefficients.
+    a = m1 + m2
+    b = -m1 * m2 * (lam1 + lam2)
+    c = m2 * product
+
+    discriminant = b**2 - 4.0 * a * c
+
+    # Allow a very small negative value caused by floating-point error.
+    tolerance = 1e-12 * max(b**2, abs(4.0 * a * c), 1.0)
+
+    if discriminant < -tolerance:
+        return []
+
+    discriminant = max(0.0, discriminant)
+
+    sqrt_disc = math.sqrt(discriminant)
+
+    # Numerically stable quadratic solution.
+    q = -0.5 * (b + math.copysign(sqrt_disc, b))
+
+    if abs(q) < 1e-15:
+        roots = [-b / (2.0 * a)]
+    else:
+        roots = [q / a, c / q]
 
     solutions = []
-    for root in roots:
-        if abs(float(np.imag(root))) > 1e-8:
-            continue
-        m2 = float(np.real(root))
-        if m2 <= 0:
-            continue
-        m1 = product / m2
-        check = solve_system(m1, m2, k1, k2)
-        error = float(np.max(np.abs(check["frequency"] - [f1, f2])))
-        if error < 1e-6:
-            solutions.append({"m1": m1, "m2": m2, "error": error})
 
+    for root in roots:
+        k2 = float(root)
+
+        if not np.isfinite(k2) or k2 <= 0:
+            continue
+
+        k1 = product / k2
+
+        if not np.isfinite(k1) or k1 <= 0:
+            continue
+
+        try:
+            check = solve_system(m1, m2, k1, k2)
+        except (ValueError, np.linalg.LinAlgError):
+            continue
+
+        calculated = check["frequency"]
+        target = np.array([f1, f2], dtype=float)
+
+        error = float(
+            np.max(np.abs(calculated - target))
+        )
+
+        # Relative validation.
+        if np.allclose(
+            calculated,
+            target,
+            rtol=1e-7,
+            atol=1e-9
+        ):
+            solutions.append({
+                "k1": float(k1),
+                "k2": float(k2),
+                "error": error
+            })
+
+    # Remove duplicate solutions.
     unique = []
-    for item in sorted(solutions, key=lambda x: x["m2"]):
-        if not unique or abs(item["m2"] - unique[-1]["m2"]) > 1e-7 * max(1, item["m2"]):
+
+    for item in sorted(solutions, key=lambda x: x["k2"]):
+        duplicate = any(
+            np.isclose(
+                item["k2"],
+                existing["k2"],
+                rtol=1e-7,
+                atol=1e-10
+            )
+            for existing in unique
+        )
+
+        if not duplicate:
             unique.append(item)
+
     return unique
 
 
