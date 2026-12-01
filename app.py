@@ -415,7 +415,7 @@ canvas{width:100%;display:block}
     <span><i class="dot" style="background:#e69b32"></i>Mass 2</span>
     <span>Garis putus-putus = posisi kesetimbangan</span>
   </div>
-  <p class="note">Seret bagian massa ketika Ready atau Paused untuk mengubah simpangan. Ketika massa digeser, sistem beralih ke Combined modes agar kondisi konfigurasi baru tetap dapat direpresentasikan.</p>
+  <p class="note">Seret bagian massa ketika Ready atau Paused untuk mengubah simpangan. Ketika massa digeser, sistem beralih ke Combined modes agar kondisi konfigurasi baru tetap dapat direpresentasikan. Skala gambar tetap selama satu simulasi, sehingga posisi visual tidak berubah-ubah hanya karena waktu animasi berjalan.</p>
 </div>
 
 <div class="panel">
@@ -455,11 +455,35 @@ let coeff=makeCoefficients(u0,v0);
 const maxHistory=1400;
 const visibleTime=8;
 
-// Fixed drawing scale: it does not change frame by frame.
-const maxInitial=Math.max(Math.abs(P.u10),Math.abs(P.u20),0.02);
-const visualScale=Math.min(95/maxInitial,260);
-const eq=[145,310];
-const massH=42, massW=104;
+// The visual scale is recalculated only when parameters or the manually
+// selected initial configuration change. It remains fixed during each run.
+let visualScale=260;
+const eq=[130,340];
+const baseMassH=42, baseMassW=104;
+function massDimensions(index){
+  const masses=[P.m1,P.m2];
+  const reference=Math.sqrt((P.m1+P.m2)/2);
+  const factor=Math.max(0.75,Math.min(1.35,Math.sqrt(masses[index])/reference));
+  return {w:baseMassW*factor,h:baseMassH*factor};
+}
+function displacementEnvelope(){
+  const result=[0,0];
+  const activeModes=mode==="1"?[0]:(mode==="2"?[1]:[0,1]);
+  for(let j=0;j<2;j++){
+    for(const i of activeModes){
+      const amplitude=Math.hypot(coeff.C[i],coeff.D[i]);
+      result[j]+=Math.abs(PHI[j][i])*amplitude;
+    }
+  }
+  return result;
+}
+function updateVisualScale(){
+  const envelope=displacementEnvelope();
+  const maximum=Math.max(envelope[0],envelope[1]);
+  // Each mass stays within about 55 px of equilibrium at peak amplitude.
+  visualScale=maximum>1e-12?55/maximum:260;
+}
+updateVisualScale();
 
 function makeCoefficients(u,v){
   const det=PHI[0][0]*PHI[1][1]-PHI[0][1]*PHI[1][0];
@@ -490,6 +514,7 @@ function response(t){
 }
 function setMode(next){
   mode=next;
+  updateVisualScale();
   // A pure-mode display uses the corresponding modal component only.
   const status=mode==="combined"?"Combined modes":`Mode ${mode} only`;
   document.getElementById("status").textContent="● "+status+" - Ready";
@@ -516,6 +541,7 @@ function drawSystem(u){
   ctx.clearRect(0,0,w,h);
   const x=w/2;
   const y1=eq[0]-u[0]*visualScale, y2=eq[1]-u[1]*visualScale;
+  const d1=massDimensions(0), d2=massDimensions(1);
   // support and equilibrium references
   ctx.fillStyle="#536579"; ctx.fillRect(x-100,28,200,7);
   ctx.strokeStyle="#a0acb9"; ctx.lineWidth=2;
@@ -527,11 +553,11 @@ function drawSystem(u){
   ctx.setLineDash([]);
   // springs follow their actual endpoints
   ctx.strokeStyle="#2877b9";ctx.lineWidth=3;
-  spring(x,35,y1-massH/2);
-  spring(x,y1+massH/2,y2-massH/2);
-  // masses
-  ctx.fillStyle="#2877b9";ctx.fillRect(x-massW/2,y1-massH/2,massW,massH);
-  ctx.fillStyle="#e69b32";ctx.fillRect(x-massW/2,y2-massH/2,massW,massH);
+  spring(x,35,y1-d1.h/2,Math.max(5,Math.min(11,5+Math.sqrt(P.k1)/8)));
+  spring(x,y1+d1.h/2,y2-d2.h/2,Math.max(5,Math.min(11,5+Math.sqrt(P.k2)/8)));
+  // Mass block dimensions reflect relative mass (with bounded visual scaling).
+  ctx.fillStyle="#2877b9";ctx.fillRect(x-d1.w/2,y1-d1.h/2,d1.w,d1.h);
+  ctx.fillStyle="#e69b32";ctx.fillRect(x-d2.w/2,y2-d2.h/2,d2.w,d2.h);
   ctx.font="bold 15px Arial";ctx.textAlign="center";ctx.textBaseline="middle";ctx.fillStyle="white";
   ctx.fillText("m₁",x,y1);ctx.fillText("m₂",x,y2);
   ctx.font="12px Arial";ctx.fillStyle="#526477";
@@ -546,7 +572,8 @@ function drawSystem(u){
 function drawGraph(){
   const {w,h}=resize(graph,gctx);gctx.clearRect(0,0,w,h);
   const left=48,right=w-12,top=16,bottom=h-30,gw=right-left,gh=bottom-top;
-  const maxV=Math.max(0.02,Math.abs(u0[0]),Math.abs(u0[1]))*1.35;
+  const envelope=displacementEnvelope();
+  const maxV=Math.max(0.01,envelope[0],envelope[1])*1.15;
   const zero=top+gh/2;
   gctx.strokeStyle="#e2e8ef";gctx.lineWidth=1;
   for(let i=0;i<=4;i++){const y=top+gh*i/4;gctx.beginPath();gctx.moveTo(left,y);gctx.lineTo(right,y);gctx.stroke();}
@@ -642,6 +669,7 @@ document.getElementById("pause").onclick=()=>{
 document.getElementById("reset").onclick=()=>{
   coeff=makeCoefficients([P.u10,P.u20],[P.v10,P.v20]);
   u0=[P.u10,P.u20];v0=[P.v10,P.v20];mode=document.getElementById("mode").value;
+  updateVisualScale();
   document.getElementById("mode").value=mode;
   prepareInitial();
 };
@@ -659,8 +687,9 @@ canvas.addEventListener("pointerdown",event=>{
   if(playing||state==="preparing"||state==="equilibrium-hold")return;
   const p=pointerPosition(event), x=canvas.clientWidth/2;
   const y1=eq[0]-current[0]*visualScale,y2=eq[1]-current[1]*visualScale;
-  if(Math.abs(p.x-x)<=massW/2+12 && Math.abs(p.y-y1)<=massH/2+12)dragIndex=0;
-  else if(Math.abs(p.x-x)<=massW/2+12 && Math.abs(p.y-y2)<=massH/2+12)dragIndex=1;
+  const d1=massDimensions(0),d2=massDimensions(1);
+  if(Math.abs(p.x-x)<=d1.w/2+12 && Math.abs(p.y-y1)<=d1.h/2+12)dragIndex=0;
+  else if(Math.abs(p.x-x)<=d2.w/2+12 && Math.abs(p.y-y2)<=d2.h/2+12)dragIndex=1;
   if(dragIndex>=0){canvas.classList.add("dragging");canvas.setPointerCapture(event.pointerId);}
 });
 canvas.addEventListener("pointermove",event=>{
@@ -672,6 +701,7 @@ canvas.addEventListener("pointermove",event=>{
   v0=[0,0];
   coeff=makeCoefficients(u0,v0);
   mode="combined";document.getElementById("mode").value="combined";
+  updateVisualScale();
   simTime=0;state="ready";
   setStatus("Manual configuration - Ready");
   renderAll(current);
